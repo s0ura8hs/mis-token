@@ -3,11 +3,12 @@
 // Nothing secret is in this file, and the OTP is never returned to callers.
 
 const http = require("node:http");
+const crypto = require("node:crypto");
 
 const PORT = process.env.PORT || 3000;
-const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID || "";
-const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN || "";
-const SERVICE_SID = process.env.TWILIO_VERIFY_SERVICE_SID || "";
+const ACCOUNT_SID = (process.env.TWILIO_ACCOUNT_SID || "").trim();
+const AUTH_TOKEN = (process.env.TWILIO_AUTH_TOKEN || "").trim();
+const SERVICE_SID = (process.env.TWILIO_VERIFY_SERVICE_SID || "").trim();
 // Numbers allowed to receive OTPs, comma-separated. Each entry is run
 // through normalizePhone below, so +919876543210, 919876543210 and the bare
 // 9876543210 all work — a format mismatch here would silently block every OTP.
@@ -18,6 +19,12 @@ const ALLOWED_PHONES_RAW = (process.env.ALLOWED_PHONES || "")
   .filter(Boolean);
 
 const configured = Boolean(ACCOUNT_SID && AUTH_TOKEN && SERVICE_SID);
+
+// Razorpay: Key ID is public (the site checkout uses it), Key Secret stays
+// only in Render environment variables, exactly like the Twilio token.
+const RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || "").trim();
+const RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || "").trim();
+const paymentsConfigured = Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
 
 // Simple in-memory rate limits (per phone).
 const hits = new Map();
@@ -98,11 +105,86 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       configured,
       allowedPhones: ALLOWED_PHONES.length,
+      paymentsConfigured,
     });
   }
 
   if (req.method !== "POST") {
     return sendJson(res, 404, { ok: false, error: "Not found" });
+  }
+
+  // ---- Payments (Razorpay) ----
+  if (url.pathname === "/create-order" || url.pathname === "/verify-payment") {
+    if (!paymentsConfigured) {
+      return sendJson(res, 503, {
+        ok: false,
+        error: "Payments are not available right now. Please try again.",
+      });
+    }
+    const body = await readBody(req);
+    try {
+      if (url.pathname === "/create-order") {
+        const amount = Number(body.amountPaise);
+        if (!Number.isInteger(amount) || amount < 100 || amount > 100000000) {
+          return sendJson(res, 400, { ok: false, error: "Invalid amount" });
+        }
+        const receipt =
+          typeof body.receipt === "string" && body.receipt.length <= 40
+            ? body.receipt
+            : "mis_" + Date.now();
+        const r = await fetch("https://api.razorpay.com/v1/orders", {
+          method: "POST",
+          headers: {
+            Authorization:
+              "Basic " +
+              Buffer.from(`${RAZORPAY_KEY_ID}:${RAZORPAY_KEY_SECRET}`).toString("base64"),
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ amount, currency: "INR", receipt }),
+          signal: AbortSignal.timeout(15000),
+        });
+        const data = await r.json().catch(() => ({}));
+        if (r.status >= 200 && r.status < 300 && data.id) {
+          return sendJson(res, 200, {
+            ok: true,
+            orderId: data.id,
+            amount: data.amount,
+            currency: data.currency,
+            keyId: RAZORPAY_KEY_ID,
+          });
+        }
+        console.error("Razorpay order failed with status", r.status);
+        return sendJson(res, 502, {
+          ok: false,
+          error: "Payments are not available right now. Please try again.",
+        });
+      }
+      // /verify-payment — signature check, secret never leaves this service
+      const orderId = body.razorpay_order_id;
+      const paymentId = body.razorpay_payment_id;
+      const signature = body.razorpay_signature;
+      if (
+        typeof orderId !== "string" ||
+        typeof paymentId !== "string" ||
+        typeof signature !== "string"
+      ) {
+        return sendJson(res, 400, { ok: false, error: "Invalid payment data" });
+      }
+      const expected = crypto
+        .createHmac("sha256", RAZORPAY_KEY_SECRET)
+        .update(orderId + "|" + paymentId)
+        .digest("hex");
+      const valid =
+        expected.length === signature.length &&
+        crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+      return sendJson(res, 200, { ok: true, verified: valid });
+    } catch (err) {
+      console.error("Payment service error:", err.name || "unknown");
+      return sendJson(res, 502, {
+        ok: false,
+        error: "Payments are not available right now. Please try again.",
+      });
+    }
   }
 
   if (!configured) {
@@ -133,17 +215,18 @@ const server = http.createServer(async (req, res) => {
           error: "Too many OTP requests. Please wait a few minutes.",
         });
       }
-      const { status } = await twilio("Verifications", {
+      const { status, data } = await twilio("Verifications", {
         To: phone,
         Channel: "sms",
       });
       if (status >= 200 && status < 300) {
         return sendJson(res, 200, { ok: true });
       }
-      console.error("Twilio send failed with status", status);
+      console.error("Twilio send failed", status, data && data.code);
       return sendJson(res, 502, {
         ok: false,
         error: "Unable to send OTP to this number right now. Please try again.",
+        debug: { status, code: (data && data.code) || null },
       });
     }
 

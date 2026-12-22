@@ -40,3 +40,23 @@ while can take ~30-60 seconds to wake up. That is normal on the free plan.
   → `{ ok: true, approved: true|false }`
 
 The OTP itself is never returned by this service.
+
+## Payments (Razorpay)
+
+Same service also creates Razorpay orders and verifies payment signatures.
+Add two more Render environment variables:
+
+- `RAZORPAY_KEY_ID` = Key ID from Razorpay Dashboard (rzp_test_... first)
+- `RAZORPAY_KEY_SECRET` = Key Secret (Render only, never in chat or code)
+
+Endpoints:
+
+- `POST /create-order` `{ "amountPaise": 4088200, "receipt": "order_1" }`
+  → `{ ok, orderId, amount, currency, keyId }`
+- `POST /verify-payment`
+  `{ "razorpay_order_id": "...", "razorpay_payment_id": "...", "razorpay_signature": "..." }`
+  → `{ ok, verified: true|false }`
+
+`/health` also reports `paymentsConfigured`.
+Customers see the business/brand name set in Razorpay (use "MIS GATE Academy"),
+never your bank account details; settlements land in your linked bank account.
