@@ -107,3 +107,18 @@ once it is known. OTPs, tokens and phone numbers are never logged.
 Customers see the business/brand name set in Razorpay (use
 "MIS GATE Academy"), never bank account details; settlements land in the
 linked bank account.
+
+## OTP troubleshooting (SMS)
+
+The site shows only a plain error, but Render logs print
+`Twilio send failed <status> <code>` and the API response carries
+`debug: {status, code}` (visible in the browser console). Fixes by status:
+
+| Status / code | Meaning | Fix |
+|---|---|---|
+| **401 / 20003** | Twilio rejected the Account SID + Auth Token pair (authentication error). Code path is fine; the credentials in Render env are wrong or mismatched. | Re-copy **Account SID** and **Auth Token** from the Twilio Console dashboard (same account that owns the Verify Service), paste into Render env `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` with **no quotes and no spaces**, save and redeploy. If the token was rotated, the old one stops working — always use the current primary token. |
+| 403 | Number not verified on the trial account, or India geo permission disabled. | Verify the number in Twilio Console (Phone Numbers → Verified Caller IDs) and enable India in Verify → Settings → Geo Permissions. |
+| 403 / `not_allowed` (our debug code) | Number entered is not in `ALLOWED_PHONES`. | Set `ALLOWED_PHONES` in Render env to the exact mobile number used on the site (10-digit, 91… or +91… all work), save and redeploy. |
+| 404 | Verify Service SID wrong / belongs to another account. | Re-copy `TWILIO_VERIFY_SERVICE_SID` (starts with `VA`) from Verify → Services in the same Twilio account. |
+| 429 | Too many OTP requests. | Wait 10 minutes; limits are 5 sends / 10 verify attempts per number per 10 minutes. |
+| 503 | Twilio env vars missing on Render. | Set `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_VERIFY_SERVICE_SID` and redeploy; `/health` should show `configured:true`. |

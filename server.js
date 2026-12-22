@@ -196,8 +196,10 @@ async function checkOtp(phone, code) {
 function phoneGate(body) {
   const phone = normalizePhone(body && body.phone);
   if (!phone) return { status: 400, error: "Invalid mobile number" };
-  if (ALLOWED_PHONES.length && !ALLOWED_PHONES.includes(phone))
-    return { status: 403, error: "Unable to send OTP to this number right now. Please try again." };
+  if (ALLOWED_PHONES.length && !ALLOWED_PHONES.includes(phone)) {
+    console.error("OTP blocked: number not in ALLOWED_PHONES");
+    return { status: 403, error: "Unable to send OTP to this number right now. Please try again.", debug: { status: 403, code: "not_allowed" } };
+  }
   return { phone };
 }
 
@@ -410,7 +412,7 @@ const server = http.createServer(async (req, res) => {
     if (route === "POST /send-otp" || route === "POST /auth/request-otp") {
       const body = await readBody(req);
       const gate = phoneGate(body);
-      if (!gate.phone) return sendJson(res, gate.status, { ok: false, error: gate.error });
+      if (!gate.phone) return sendJson(res, gate.status, { ok: false, error: gate.error, ...(gate.debug ? { debug: gate.debug } : {}) });
       const r = await sendOtp(gate.phone);
       if (r.ok) return sendJson(res, 200, { ok: true });
       return sendJson(res, r.status, { ok: false, error: r.error, ...(r.debug ? { debug: r.debug } : {}) });
@@ -418,7 +420,7 @@ const server = http.createServer(async (req, res) => {
     if (route === "POST /verify-otp") {
       const body = await readBody(req);
       const gate = phoneGate(body);
-      if (!gate.phone) return sendJson(res, gate.status, { ok: false, error: gate.error });
+      if (!gate.phone) return sendJson(res, gate.status, { ok: false, error: gate.error, ...(gate.debug ? { debug: gate.debug } : {}) });
       const code = typeof body.code === "string" ? body.code.trim() : "";
       if (!/^\d{4,10}$/.test(code))
         return sendJson(res, 400, { ok: false, error: "Invalid OTP" });
@@ -430,7 +432,7 @@ const server = http.createServer(async (req, res) => {
     if (route === "POST /auth/verify-otp") {
       const body = await readBody(req);
       const gate = phoneGate(body);
-      if (!gate.phone) return sendJson(res, gate.status, { ok: false, error: gate.error });
+      if (!gate.phone) return sendJson(res, gate.status, { ok: false, error: gate.error, ...(gate.debug ? { debug: gate.debug } : {}) });
       const code = typeof body.code === "string" ? body.code.trim() : "";
       if (!/^\d{4,10}$/.test(code))
         return sendJson(res, 400, { ok: false, error: "Invalid OTP" });
