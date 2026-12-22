@@ -1,1 +1,16 @@
-{"description":"Tiny Twilio Verify OTP relay for MIS GATE Academy","engines":{"node":">=18"},"main":"server.js","name":"mis-otp-service","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
+{
+  "description": "MIS GATE Academy backend: OTP login, orders, enrollments, progress, payments",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "mis-otp-service",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "2.0.0",
+  "dependencies": {
+    "pg": "^8.13.0"
+  }
+}
