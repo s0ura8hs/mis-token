@@ -82,6 +82,8 @@ const store = {};
 for (const c of COLLECTIONS) store[c] = new Map();
 let dbMode = "file";
 let pgPool = null;
+let dbConnected = false;   // true only when Postgres init succeeded
+let lastWriteAt = null;    // ISO time of last successful persisted write
 const DATA_FILE = path.join(__dirname, "data.json");
 
 function fileSave() {
@@ -100,11 +102,25 @@ function fileLoad() {
 }
 async function pgInit() {
   const { Pool } = require("pg"); // lazy: only needed with DATABASE_URL
+  const url = (process.env.DATABASE_URL || "").trim();
+  // Neon (and most hosted Postgres) require SSL. Localhost does not.
+  // sslmode=disable in the string is respected; otherwise non-local
+  // connections use SSL with rejectUnauthorized:false (Neon pooler certs).
+  const isLocal = /localhost|127\.0\.0\.1/.test(url);
+  const ssl = isLocal || /sslmode=disable/.test(url)
+    ? false
+    : { rejectUnauthorized: false };
   pgPool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL)
-      ? false
-      : { rejectUnauthorized: false },
+    connectionString: url,
+    ssl,
+    max: 5,                        // Neon free tier: keep pool small
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 15000, // Neon cold start can be slow
+  });
+  pgPool.on("error", (e) => {
+    // Idle-client errors must not crash the service.
+    dbConnected = false;
+    console.error("Postgres pool error:", e.code || e.name);
   });
   await pgPool.query(
     `CREATE TABLE IF NOT EXISTS kv (
@@ -114,9 +130,10 @@ async function pgInit() {
   const { rows } = await pgPool.query("SELECT collection, id, data FROM kv");
   for (const r of rows)
     if (store[r.collection]) store[r.collection].set(r.id, r.data);
+  dbConnected = true;
 }
 function persist(collection, id) {
-  if (dbMode === "postgres") {
+  if (dbMode === "postgres" && pgPool) {
     const v = store[collection].get(id);
     const q = v === undefined
       ? pgPool.query("DELETE FROM kv WHERE collection=$1 AND id=$2", [collection, id])
@@ -125,9 +142,16 @@ function persist(collection, id) {
            ON CONFLICT (collection, id) DO UPDATE SET data=EXCLUDED.data`,
           [collection, id, JSON.stringify(v)]
         );
-    q.catch((e) => console.error("DB write failed:", e.code || e.name));
+    q.then(() => { dbConnected = true; lastWriteAt = new Date().toISOString(); })
+     .catch((e) => {
+       dbConnected = false;
+       console.error("DB write failed:", e.code || e.name);
+     });
   } else {
-    try { fileSave(); } catch (e) { console.error("File store write failed:", e.code || e.name); }
+    try {
+      fileSave();
+      lastWriteAt = new Date().toISOString();
+    } catch (e) { console.error("File store write failed:", e.code || e.name); }
   }
 }
 function put(collection, id, value) { store[collection].set(id, value); persist(collection, id); }
@@ -405,6 +429,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true, configured, allowedPhones: ALLOWED_PHONES.length,
         paymentsConfigured, emailConfigured, db: dbMode,
+        dbConnected, lastWriteAt,
       });
     }
 
@@ -685,7 +710,12 @@ const server = http.createServer(async (req, res) => {
       await pgInit();
       dbMode = "postgres";
     } catch (e) {
+      // DATABASE_URL set but unreachable: keep serving (file fallback) so
+      // login still works, but /health shows db:"file", dbConnected:false
+      // so the misconfiguration is visible instead of silent data loss.
       console.error("Postgres init failed, falling back to file store:", e.code || e.name);
+      dbMode = "file";
+      dbConnected = false;
       fileLoad();
     }
   } else {

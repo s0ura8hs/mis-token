@@ -65,19 +65,57 @@ the gateway form as test email / test password. **Remove both env vars
 immediately after activation** — while set, anyone who knows them can log
 in as that account. `/health` never reveals whether test login is enabled.
 
-## Storage — read this
+## Storage — read this (database / memory)
+
+All collections — users, sessions, orders, enrollments, progress,
+pendingSignups, emailOtps — are persisted through one storage layer.
 
 - With `DATABASE_URL` set: Postgres (auto-created `kv` table, JSONB blobs).
-  Free option: create a Neon project (neon.tech) and paste its connection
-  string as `DATABASE_URL`.
+  Accounts, orders, enrollments and progress survive Render restarts and
+  redeploys. `/health` then reports `db: "postgres"`, `dbConnected: true`
+  and `lastWriteAt` (time of the last successful write).
 - Without it: a local `data.json` file. **Render's free disk is ephemeral** —
-  users, orders and enrollments in `data.json` are wiped on every restart
-  or redeploy. Fine for a quick test, not for keeping accounts.
+  users, orders, enrollments and progress in `data.json` are **wiped on
+  every restart or redeploy**, so the site "forgets" everyone. Fine for a
+  quick test, not for keeping accounts. `/health` shows `db: "file"`.
+- If `DATABASE_URL` is set but Postgres is unreachable at boot, the service
+  still starts on the file fallback (login keeps working) and `/health`
+  shows `db: "file"`, `dbConnected: false` — fix the connection string and
+  redeploy; do not ignore that state.
+
+### Neon free Postgres setup (one-time, ~5 minutes)
+
+1. Go to **neon.tech** and sign up (GitHub/Google login works, no card).
+2. **Create project** — name it e.g. `mis-gate-academy`, region closest to
+   your Render region, Postgres version default.
+3. On the project dashboard, open **Connection Details** (or "Connect").
+   Choose the **pooled** connection string if offered (host contains
+   `-pooler`), database `neondb`, role `neondb_owner`. Copy the full
+   string — it looks like
+   `postgresql://neondb_owner:****@ep-xxxx-pooler.<region>.aws.neon.tech/neondb?sslmode=require`.
+   Treat it as a secret: never paste it in chat or code.
+4. Render → `mis-token` service → **Environment** → add
+   `DATABASE_URL` = that connection string (no quotes, no spaces).
+5. **Save** — Render redeploys automatically. The `kv` table is created on
+   first boot; no SQL to run by hand.
+6. Verify: open https://mis-token.onrender.com/health — it must show
+   `"db":"postgres"` and `"dbConnected":true`. Then sign up on the site,
+   restart/redeploy the Render service once, and log in again — the account
+   and My Courses must still be there.
+7. Until step 6 passes, accounts/orders reset on every Render restart
+   (current file mode). Existing file-mode accounts do **not** migrate
+   automatically — set Neon up before real users sign up.
+
+Note on OTP audience: `ALLOWED_PHONES` currently restricts SMS OTP to the
+owner's number only (protects the Twilio trial quota). For other users to
+log in by mobile, remove/extend `ALLOWED_PHONES` **and** upgrade Twilio off
+the trial (trial only sends to verified numbers). Email OTP has no such
+allow-list but needs the Resend/Brevo sender setup above.
 
 ## API
 
 Public / legacy (kept working):
-- `GET /health` → `{ ok, configured, allowedPhones, paymentsConfigured, emailConfigured, db }`
+- `GET /health` → `{ ok, configured, allowedPhones, paymentsConfigured, emailConfigured, db, dbConnected, lastWriteAt }`
 - `POST /send-otp` `{phone}` · `POST /verify-otp` `{phone, code}`
 - `POST /create-order` `{amountPaise}` · `POST /verify-payment` `{...signature}`
 
