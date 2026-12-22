@@ -24,9 +24,46 @@ Free services sleep after inactivity; the first request can take
 | `RAZORPAY_KEY_ID` | Razorpay Key ID (`rzp_test_...` first, then live) |
 | `RAZORPAY_KEY_SECRET` | Razorpay Key Secret (secret) |
 | `DATABASE_URL` | Postgres connection string (see storage warning below) |
+| `RESEND_API_KEY` | Resend API key for email OTP (preferred provider) |
+| `BREVO_API_KEY` | Brevo API key for email OTP (used if no Resend key) |
+| `EMAIL_FROM` | Sender, e.g. `MIS GATE Academy <onboarding@resend.dev>` (default) |
+| `OTP_PEPPER` | Optional stable secret used to hash email OTP codes at rest |
+| `TEST_LOGIN_EMAIL` + `TEST_LOGIN_OTP` | Reviewer test login — see below, remove after review |
 
 Do NOT set `ALLOW_TEST_OTP` on Render. It exists only for local testing
-(accepts code `123456` without sending SMS) and would let anyone log in.
+(accepts code `123456` without sending SMS/email) and would let anyone log in.
+
+## Email OTP setup
+
+Login offers Mobile (SMS) and Email tabs. Email OTP needs one provider key
+in Render env (never in code or chat):
+
+- **Resend** (preferred): free tier 100 emails/day. Set `RESEND_API_KEY`.
+  With the default sender `onboarding@resend.dev`, mail is delivered **only
+  to the Resend account's own email address** until you verify your own
+  domain in Resend and set `EMAIL_FROM` to an address on that domain.
+- **Brevo**: free tier 300 emails/day. Set `BREVO_API_KEY` and `EMAIL_FROM`
+  to a verified sender. Brevo may require account approval before sending.
+
+Codes are 6 digits, valid 10 minutes, max 5 attempts, stored only as a
+peppered hash. Account matching rule: **email first, then phone** — logging
+in by email and later by mobile (or vice versa) with matching details uses
+the same account, no duplicates.
+
+## Reviewer test login (payment-gateway review)
+
+Payment gateways (e.g. Razorpay activation) ask for a website link and a
+test email + test password because payment requires login. For that review
+only, set BOTH on Render:
+
+- `TEST_LOGIN_EMAIL` = the test email you share with the reviewer
+- `TEST_LOGIN_OTP` = a 6-digit code you share as the "test password"
+
+Then that email receives no mail; entering that code on the Email tab logs
+the reviewer into a normal account that can reach checkout. Share them in
+the gateway form as test email / test password. **Remove both env vars
+immediately after activation** — while set, anyone who knows them can log
+in as that account. `/health` never reveals whether test login is enabled.
 
 ## Storage — read this
 
@@ -40,7 +77,7 @@ Do NOT set `ALLOW_TEST_OTP` on Render. It exists only for local testing
 ## API
 
 Public / legacy (kept working):
-- `GET /health` → `{ ok, configured, allowedPhones, paymentsConfigured, db }`
+- `GET /health` → `{ ok, configured, allowedPhones, paymentsConfigured, emailConfigured, db }`
 - `POST /send-otp` `{phone}` · `POST /verify-otp` `{phone, code}`
 - `POST /create-order` `{amountPaise}` · `POST /verify-payment` `{...signature}`
 
@@ -48,7 +85,10 @@ Auth:
 - `POST /auth/request-otp` `{phone}`
 - `POST /auth/verify-otp` `{phone, code}` → `{token, user}` or
   `{needsSignup: true, signupToken}` for a new number
-- `POST /auth/complete-signup` `{signupToken, name, email}` → `{token, user}`
+- `POST /auth/request-email-otp` `{email}` · `POST /auth/verify-email-otp`
+  `{email, code}` → `{token, user}` or `{needsSignup: true, signupToken}`
+- `POST /auth/complete-signup` `{signupToken, name, email}` (from SMS) or
+  `{signupToken, name, mobile?}` (from email) → `{token, user}`
 - `GET /auth/me` · `POST /auth/logout` (Bearer token)
 
 Logged-in (`Authorization: Bearer <token>`):

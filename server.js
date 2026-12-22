@@ -29,6 +29,25 @@ const RAZORPAY_KEY_ID = (process.env.RAZORPAY_KEY_ID || "").trim();
 const RAZORPAY_KEY_SECRET = (process.env.RAZORPAY_KEY_SECRET || "").trim();
 const paymentsConfigured = Boolean(RAZORPAY_KEY_ID && RAZORPAY_KEY_SECRET);
 
+// Email OTP provider: Resend preferred, Brevo fallback. Keys only in env.
+// EMAIL_FROM must be a verified sender/domain for real delivery (the
+// onboarding@resend.dev default only delivers to the Resend account owner).
+const RESEND_API_KEY = (process.env.RESEND_API_KEY || "").trim();
+const BREVO_API_KEY = (process.env.BREVO_API_KEY || "").trim();
+const EMAIL_FROM = (process.env.EMAIL_FROM || "").trim() ||
+  "MIS GATE Academy <onboarding@resend.dev>";
+const emailConfigured = Boolean(RESEND_API_KEY || BREVO_API_KEY);
+// Pepper for hashing email OTP codes at rest. Set OTP_PEPPER in env for a
+// stable value; falls back to other server secrets, then a local default.
+// Reviewer test login (e.g. payment-gateway website review): when BOTH are
+// set, that one email gets no mail and only that OTP is accepted. Set on
+// Render only during review, then REMOVE both. Health never reveals this.
+const TEST_LOGIN_EMAIL = (process.env.TEST_LOGIN_EMAIL || "").trim().toLowerCase();
+const TEST_LOGIN_OTP = (process.env.TEST_LOGIN_OTP || "").trim();
+const testLoginEnabled = Boolean(TEST_LOGIN_EMAIL && TEST_LOGIN_OTP);
+const OTP_PEPPER = (process.env.OTP_PEPPER || "").trim() ||
+  AUTH_TOKEN || RAZORPAY_KEY_SECRET || "mis-local-pepper";
+
 // LOCAL TESTING ONLY. When ALLOW_TEST_OTP=1, /auth/request-otp sends no SMS
 // and code 123456 is accepted. NEVER set this in production (Render).
 const ALLOW_TEST_OTP = process.env.ALLOW_TEST_OTP === "1";
@@ -58,7 +77,7 @@ const COURSES = {
 // Not set           -> data.json next to this file. WARNING: Render's free
 // disk is ephemeral, so data.json is wiped on restart/redeploy. Set
 // DATABASE_URL for anything you want to keep.
-const COLLECTIONS = ["users", "sessions", "orders", "enrollments", "progress", "pendingSignups"];
+const COLLECTIONS = ["users", "sessions", "orders", "enrollments", "progress", "pendingSignups", "emailOtps"];
 const store = {};
 for (const c of COLLECTIONS) store[c] = new Map();
 let dbMode = "file";
@@ -182,6 +201,121 @@ function phoneGate(body) {
   return { phone };
 }
 
+// ---- email OTP ----
+const normalizeEmail = (raw) => {
+  if (typeof raw !== "string") return null;
+  const email = raw.trim().toLowerCase();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 254 ? email : null;
+};
+const emailOtpHash = (email, code) => sha256(email + "|" + code + "|" + OTP_PEPPER);
+
+async function sendEmail(to, subject, text) {
+  // Returns true on provider accept. Never logs address, code or key.
+  try {
+    if (RESEND_API_KEY) {
+      const r = await fetch("https://api.resend.com/emails", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + RESEND_API_KEY,
+          "Content-Type": "application/json",
+          "User-Agent": "mis-gate-academy/1.0",
+        },
+        body: JSON.stringify({ from: EMAIL_FROM, to: [to], subject, text }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (r.status >= 200 && r.status < 300) return true;
+      console.error("Email send failed with status", r.status);
+      return false;
+    }
+    // Brevo: sender must be a verified sender; EMAIL_FROM may be
+    // "Name <addr>" or a bare address.
+    const m = /^(.*?)\s*<([^>]+)>$/.exec(EMAIL_FROM);
+    const sender = m ? { name: m[1] || "MIS GATE Academy", email: m[2] }
+                     : { name: "MIS GATE Academy", email: EMAIL_FROM };
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: {
+        "api-key": BREVO_API_KEY,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        sender, to: [{ email: to }], subject, textContent: text,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (r.status >= 200 && r.status < 300) return true;
+    console.error("Email send failed with status", r.status);
+    return false;
+  } catch (err) {
+    console.error("Email send error:", err.name || "unknown");
+    return false;
+  }
+}
+
+// Returns {ok} or {error, status}. Code stored only as a peppered hash.
+async function sendEmailOtp(email) {
+  if (rateLimited("email-send:" + email, 5, 10 * 60 * 1000))
+    return { status: 429, error: "Too many OTP requests. Please wait a few minutes." };
+  if (!ALLOW_TEST_OTP && !emailConfigured)
+    return { status: 503, error: "Unable to send OTP to this email right now. Please try again." };
+  const code = ALLOW_TEST_OTP ? "123456"
+    : String(crypto.randomInt(100000, 1000000));
+  const key = sha256(email);
+  put("emailOtps", key, {
+    hash: emailOtpHash(email, code),
+    expiresAt: Date.now() + 10 * 60 * 1000,
+    attempts: 0,
+  });
+  if (ALLOW_TEST_OTP) return { ok: true };
+  const sent = await sendEmail(
+    email,
+    "Your MIS GATE Academy login code",
+    `Your MIS GATE Academy login code is ${code}.\n\n` +
+    "It is valid for 10 minutes. Do not share this code with anyone.\n\n" +
+    "If you did not request this code, you can ignore this email."
+  );
+  if (!sent) {
+    del("emailOtps", key);
+    return { status: 502, error: "Unable to send OTP to this email right now. Please try again." };
+  }
+  return { ok: true };
+}
+
+function checkEmailOtp(email, code) {
+  if (rateLimited("email-verify:" + email, 10, 10 * 60 * 1000)) return false;
+  const key = sha256(email);
+  const rec = store.emailOtps.get(key);
+  if (!rec || rec.expiresAt < Date.now()) { if (rec) del("emailOtps", key); return false; }
+  if (rec.attempts >= 5) { del("emailOtps", key); return false; }
+  const expected = emailOtpHash(email, code);
+  const valid = expected.length === rec.hash.length &&
+    crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(rec.hash));
+  if (valid) { del("emailOtps", key); return true; }
+  rec.attempts += 1;
+  if (rec.attempts >= 5) del("emailOtps", key); else put("emailOtps", key, rec);
+  return false;
+}
+
+// Account matching rule: email first, then phone — one person, one account.
+const findUser = ({ email, phone }) => {
+  const users = [...store.users.values()];
+  if (email) {
+    const byEmail = users.find((u) => (u.email || "").toLowerCase() === email);
+    if (byEmail) return byEmail;
+  }
+  if (phone) return users.find((u) => u.phone === phone) || null;
+  return null;
+};
+function fillUserGaps(user, { name, email, phone }) {
+  let changed = false;
+  if (!user.name && name) { user.name = name; changed = true; }
+  if (!user.email && email) { user.email = email; changed = true; }
+  if (!user.phone && phone) { user.phone = phone; changed = true; }
+  if (changed) put("users", user.id, user);
+  return user;
+}
+
 function sendJson(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
@@ -268,7 +402,7 @@ const server = http.createServer(async (req, res) => {
     if (route === "GET /health") {
       return sendJson(res, 200, {
         ok: true, configured, allowedPhones: ALLOWED_PHONES.length,
-        paymentsConfigured, db: dbMode,
+        paymentsConfigured, emailConfigured, db: dbMode,
       });
     }
 
@@ -302,10 +436,13 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 400, { ok: false, error: "Invalid OTP" });
       if (!(await checkOtp(gate.phone, code)))
         return sendJson(res, 401, { ok: false, error: "Incorrect or expired OTP. Please try again." });
-      let user = [...store.users.values()].find((u) => u.phone === gate.phone);
+      const name0 = typeof body.name === "string" ? body.name.trim() : "";
+      const email0 = normalizeEmail(body.email) || "";
+      let user = findUser({ email: email0, phone: gate.phone });
+      if (user) fillUserGaps(user, { name: name0, email: email0, phone: gate.phone });
       if (!user) {
-        const name = typeof body.name === "string" ? body.name.trim() : "";
-        const email = typeof body.email === "string" ? body.email.trim() : "";
+        const name = name0;
+        const email = email0;
         if (!name) {
           // OTP is consumed; hand back a short-lived signup token so the
           // name/email step does not need a second OTP.
@@ -320,6 +457,53 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, { ok: true, token: issueSession(user), user: publicUser(user) });
     }
+    if (route === "POST /auth/request-email-otp") {
+      const body = await readBody(req);
+      const email = normalizeEmail(body.email);
+      if (!email)
+        return sendJson(res, 400, { ok: false, error: "Please enter a valid email address." });
+      if (testLoginEnabled && email === TEST_LOGIN_EMAIL) {
+        if (rateLimited("email-send:" + email, 5, 10 * 60 * 1000))
+          return sendJson(res, 429, { ok: false, error: "Too many OTP requests. Please wait a few minutes." });
+        return sendJson(res, 200, { ok: true });
+      }
+      const r = await sendEmailOtp(email);
+      if (r.ok) return sendJson(res, 200, { ok: true });
+      return sendJson(res, r.status, { ok: false, error: r.error });
+    }
+    if (route === "POST /auth/verify-email-otp") {
+      const body = await readBody(req);
+      const email = normalizeEmail(body.email);
+      if (!email)
+        return sendJson(res, 400, { ok: false, error: "Please enter a valid email address." });
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      if (!/^\d{4,10}$/.test(code))
+        return sendJson(res, 400, { ok: false, error: "Invalid OTP" });
+      if (testLoginEnabled && email === TEST_LOGIN_EMAIL) {
+        const okCode = !rateLimited("email-verify:" + email, 10, 10 * 60 * 1000) &&
+          code.length === TEST_LOGIN_OTP.length &&
+          crypto.timingSafeEqual(Buffer.from(code), Buffer.from(TEST_LOGIN_OTP));
+        if (!okCode)
+          return sendJson(res, 401, { ok: false, error: "Incorrect or expired OTP. Please try again." });
+        let testUser = findUser({ email });
+        if (!testUser) {
+          testUser = { id: uid("u_"), phone: null, name: "Test Account", email, createdAt: Date.now() };
+          put("users", testUser.id, testUser);
+        }
+        return sendJson(res, 200, { ok: true, token: issueSession(testUser), user: publicUser(testUser) });
+      }
+      if (!checkEmailOtp(email, code))
+        return sendJson(res, 401, { ok: false, error: "Incorrect or expired OTP. Please try again." });
+      const user = findUser({ email });
+      if (!user) {
+        const signupToken = crypto.randomBytes(24).toString("hex");
+        put("pendingSignups", sha256(signupToken), {
+          email, expiresAt: Date.now() + 10 * 60 * 1000,
+        });
+        return sendJson(res, 200, { ok: true, needsSignup: true, signupToken });
+      }
+      return sendJson(res, 200, { ok: true, token: issueSession(user), user: publicUser(user) });
+    }
     if (route === "POST /auth/complete-signup") {
       const body = await readBody(req);
       const key = typeof body.signupToken === "string" ? sha256(body.signupToken) : "";
@@ -327,14 +511,24 @@ const server = http.createServer(async (req, res) => {
       if (!pending || pending.expiresAt < Date.now())
         return sendJson(res, 401, { ok: false, error: "Session expired. Please request a new OTP." });
       const name = typeof body.name === "string" ? body.name.trim() : "";
-      const email = typeof body.email === "string" ? body.email.trim() : "";
       if (!name) return sendJson(res, 400, { ok: false, error: "Please enter your name." });
-      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+      // Email is already verified when signup started from email OTP;
+      // phone is already verified when it started from SMS OTP. The other
+      // one is optional here.
+      const email = pending.email || normalizeEmail(body.email) || "";
+      if (body.email && !pending.email && !email)
         return sendJson(res, 400, { ok: false, error: "Please enter a valid email address." });
+      let phone = pending.phone || null;
+      if (!phone && (body.mobile || body.phone)) {
+        phone = normalizePhone(body.mobile || body.phone);
+        if (!phone)
+          return sendJson(res, 400, { ok: false, error: "Please enter a valid 10-digit mobile number." });
+      }
       del("pendingSignups", key);
-      let user = [...store.users.values()].find((u) => u.phone === pending.phone);
+      let user = findUser({ email, phone });
+      if (user) fillUserGaps(user, { name, email, phone });
       if (!user) {
-        user = { id: uid("u_"), phone: pending.phone, name, email, createdAt: Date.now() };
+        user = { id: uid("u_"), phone, name, email, createdAt: Date.now() };
         put("users", user.id, user);
       }
       return sendJson(res, 200, { ok: true, token: issueSession(user), user: publicUser(user) });
@@ -496,6 +690,6 @@ const server = http.createServer(async (req, res) => {
     fileLoad();
   }
   server.listen(PORT, () => {
-    console.log(`MIS backend listening on ${PORT}, configured=${configured}, payments=${paymentsConfigured}, db=${dbMode}`);
+    console.log(`MIS backend listening on ${PORT}, configured=${configured}, payments=${paymentsConfigured}, email=${emailConfigured}, db=${dbMode}`);
   });
 })();

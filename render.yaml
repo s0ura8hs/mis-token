@@ -21,3 +21,15 @@ services:
         sync: false
       - key: DATABASE_URL
         sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: OTP_PEPPER
+        sync: false
+      - key: TEST_LOGIN_EMAIL
+        sync: false
+      - key: TEST_LOGIN_OTP
+        sync: false
