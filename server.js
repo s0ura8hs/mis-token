@@ -75,6 +75,24 @@ const COURSES = {
   // points: this entry, the 409 exemption and voucher exclusion in
   // POST /orders, plus the frontend TEST_COURSE block in app.js.
   "test-payment": { name: "MIS GATE Academy — Payment Test (₹1)", fee: 1, gst: 0 },
+  // Standalone Test Series packs: one per branch, ₹5,000 total payable
+  // INCLUDING GST (fee 4237 + gst 763 = 5000; nothing added on top).
+  // Free with any course of the same branch; GATE30 never discounts these.
+  "test-series-cs":   { name: "GATE Test Series — CS&IT",           fee: 4237, gst: 763, type: "test-series", branch: "CS" },
+  "test-series-dsai": { name: "GATE Test Series — DS&AI",           fee: 4237, gst: 763, type: "test-series", branch: "DSAI" },
+  "test-series-ec":   { name: "GATE Test Series — E&C",             fee: 4237, gst: 763, type: "test-series", branch: "EC" },
+  "test-series-ee":   { name: "GATE Test Series — Electrical",      fee: 4237, gst: 763, type: "test-series", branch: "EE" },
+  "test-series-me":   { name: "GATE Test Series — Mechanical",      fee: 4237, gst: 763, type: "test-series", branch: "ME" },
+  "test-series-ce":   { name: "GATE Test Series — Civil",           fee: 4237, gst: 763, type: "test-series", branch: "CE" },
+  "test-series-in":   { name: "GATE Test Series — Instrumentation", fee: 4237, gst: 763, type: "test-series", branch: "IN" },
+};
+// Branch of each course, so a Test Series pack is never sold to a student
+// who already gets that branch's test series free with their course.
+const COURSE_BRANCH = {
+  "gate28-in": "IN", "gate28-ce": "CE", "gate28-ee": "EE", "gate28-ec": "EC",
+  "gate28-dsai": "DSAI", "gate28-csit": "CS", "gate28-me": "ME",
+  "gate27-in": "IN", "gate27-ce": "CE", "gate27-ee": "EE", "gate27-ec": "EC",
+  "gate27-dsai": "DSAI", "gate27-csit": "CS", "gate27-me": "ME",
 };
 
 // ---------------------------------------------------------------- storage
@@ -616,16 +634,28 @@ const server = http.createServer(async (req, res) => {
         // TEST-PAYMENT: repeat purchase allowed for the ₹1 test course only.
         if (items.some((id) => id !== "test-payment" && enrolled.has(id)))
           return sendJson(res, 409, { ok: false, error: "One of these courses is already in My Courses." });
+        // Test Series is FREE with a course of the same branch: never sell
+        // the standalone pack to a student who already has it included,
+        // whether via an existing enrollment or a course in this same order.
+        const ownedBranches = new Set(
+          [...enrolled, ...items].map((id) => COURSE_BRANCH[id]).filter(Boolean));
+        if (items.some((id) => COURSES[id].type === "test-series" &&
+            ownedBranches.has(COURSES[id].branch)))
+          return sendJson(res, 409, { ok: false,
+            error: "This branch's Test Series is already included free with your course." });
         const lines = items.map((id) => ({
           courseId: id, name: COURSES[id].name,
+          type: COURSES[id].type || "course",
+          branch: COURSES[id].branch || COURSE_BRANCH[id] || null,
           fee: COURSES[id].fee, gst: COURSES[id].gst,
           total: COURSES[id].fee + COURSES[id].gst,
         }));
         const subtotal = lines.reduce((s, l) => s + l.total, 0);
         const voucher = typeof body.voucher === "string" ? body.voucher.trim().toUpperCase() : "";
-        // TEST-PAYMENT: voucher never discounts the ₹1 test item; total
-        // is floored at ₹1 so Razorpay always gets >= 100 paise.
-        const discountable = lines.filter((l) => l.courseId !== "test-payment")
+        // Voucher never discounts the ₹1 test item or Test Series packs
+        // (₹5,000 incl. GST is final); total floored at ₹1 for Razorpay.
+        const discountable = lines.filter((l) =>
+          l.courseId !== "test-payment" && l.type !== "test-series")
           .reduce((sum, l) => sum + l.total, 0);
         const discount = voucher === "GATE30" ? Math.round(discountable * 0.30) : 0;
         const order = {
@@ -671,6 +701,7 @@ const server = http.createServer(async (req, res) => {
           if (!store.enrollments.has(id))
             put("enrollments", id, {
               id, userId: user.id, courseId: line.courseId,
+              type: line.type || "course", branch: line.branch || null,
               orderId: order.id, createdAt: Date.now(),
             });
         }
