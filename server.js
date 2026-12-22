@@ -551,7 +551,7 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") {
     res.writeHead(204, {
       "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
       "Access-Control-Max-Age": "86400",
     });
@@ -731,8 +731,10 @@ const server = http.createServer(async (req, res) => {
 
     // ---- orders / enrollments / progress (login required) ----
     const confirmMatch = /^\/orders\/([\w-]+)\/confirm$/.exec(url.pathname);
+    const doubtDeleteMatch = /^\/doubts\/([\w-]+)$/.exec(url.pathname);
     if (url.pathname.startsWith("/orders") || url.pathname === "/enrollments" ||
-        url.pathname === "/progress" || url.pathname === "/doubts") {
+        url.pathname === "/progress" || url.pathname === "/doubts" ||
+        url.pathname.startsWith("/doubts/")) {
       const user = authUser(req);
       if (!user) return sendJson(res, 401, { ok: false, error: "Please log in again." });
 
@@ -849,6 +851,17 @@ const server = http.createServer(async (req, res) => {
       }
 
       // ---- Doubt Solving (real course enrollment required) ----
+      // Deleting needs only auth + ownership (no course check), so a
+      // student can always remove their own doubt. Another student's
+      // doubt is a plain 404 — existence is never leaked.
+      if (req.method === "DELETE" && doubtDeleteMatch) {
+        const doubt = store.doubts.get(doubtDeleteMatch[1]);
+        if (!doubt || doubt.userId !== user.id)
+          return sendJson(res, 404, { ok: false, error: "Doubt not found." });
+        del("doubts", doubt.id);
+        return sendJson(res, 200, { ok: true });
+      }
+
       if (route === "POST /doubts" || route === "GET /doubts") {
         const myCourses = realCourseEnrollments(user.id);
         if (!myCourses.length)

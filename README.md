@@ -144,6 +144,9 @@ Logged-in (`Authorization: Bearer <token>`):
   (faculty name, Jitsi meeting link, next 7:00 PM IST call slot) is
   generated on first read after `DOUBT_REPLY_DELAY_MS` (default 90000 =
   90 seconds) and then stored. Limit: 10 doubts per student per 24 hours.
+- `DELETE /doubts/:id` — deletes the logged-in student's own doubt
+  (auth + ownership only, no course check). Another student's doubt or a
+  missing id returns 404. Returns `{ok:true}`.
 
 CORS currently allows all origins so the Netlify frontend can call it.
 Tighten `Access-Control-Allow-Origin` in `server.js` to the Netlify domain
