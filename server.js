@@ -70,6 +70,11 @@ const COURSES = {
   "gate27-dsai": { name: "GATE Live Online 2027 (DS & AI)",         fee: 34000, gst: 6120 },
   "gate27-csit": { name: "GATE Live Online 2027 (CS & IT)",         fee: 34000, gst: 6120 },
   "gate27-me":   { name: "GATE Live Online 2027 (Mechanical)",      fee: 38093, gst: 6857 },
+  // TEST-PAYMENT (temporary, remove after live-payment verification):
+  // hidden ₹1 course, total exactly 100 paise, no GST. Removal touch
+  // points: this entry, the 409 exemption and voucher exclusion in
+  // POST /orders, plus the frontend TEST_COURSE block in app.js.
+  "test-payment": { name: "MIS GATE Academy — Payment Test (₹1)", fee: 1, gst: 0 },
 };
 
 // ---------------------------------------------------------------- storage
@@ -608,7 +613,8 @@ const server = http.createServer(async (req, res) => {
         if (!items.length || items.some((id) => !COURSES[id]))
           return sendJson(res, 400, { ok: false, error: "Your cart has an invalid item." });
         const enrolled = new Set(userEnrollments(user.id).map((e) => e.courseId));
-        if (items.some((id) => enrolled.has(id)))
+        // TEST-PAYMENT: repeat purchase allowed for the ₹1 test course only.
+        if (items.some((id) => id !== "test-payment" && enrolled.has(id)))
           return sendJson(res, 409, { ok: false, error: "One of these courses is already in My Courses." });
         const lines = items.map((id) => ({
           courseId: id, name: COURSES[id].name,
@@ -617,11 +623,15 @@ const server = http.createServer(async (req, res) => {
         }));
         const subtotal = lines.reduce((s, l) => s + l.total, 0);
         const voucher = typeof body.voucher === "string" ? body.voucher.trim().toUpperCase() : "";
-        const discount = voucher === "GATE30" ? Math.round(subtotal * 0.30) : 0;
+        // TEST-PAYMENT: voucher never discounts the ₹1 test item; total
+        // is floored at ₹1 so Razorpay always gets >= 100 paise.
+        const discountable = lines.filter((l) => l.courseId !== "test-payment")
+          .reduce((sum, l) => sum + l.total, 0);
+        const discount = voucher === "GATE30" ? Math.round(discountable * 0.30) : 0;
         const order = {
           id: uid("ord_"), userId: user.id, items: lines, subtotal,
           voucher: discount ? voucher : null, discount,
-          total: subtotal - discount, status: "created",
+          total: Math.max(subtotal - discount, 1), status: "created",
           razorpayOrderId: null, paymentId: null, createdAt: Date.now(),
         };
         if (paymentsConfigured) {
