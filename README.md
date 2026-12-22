@@ -137,6 +137,13 @@ Logged-in (`Authorization: Bearer <token>`):
   the order directly when Razorpay is not configured), creates enrollments
 - `GET /orders` · `GET /enrollments`
 - `GET /progress?courseId=` · `POST /progress` `{courseId, kind, key, value}`
+- `GET /doubts` · `POST /doubts` `{courseId, subject, question, image}` —
+  Doubt Solving, real course enrollment required (Test Series pack alone
+  does not unlock it). `image` is an optional JPEG/PNG/WebP data URL
+  (max ~1 MB). Doubts persist in the `doubts` collection. The mentor reply
+  (faculty name, Jitsi meeting link, next 7:00 PM IST call slot) is
+  generated on first read after `DOUBT_REPLY_DELAY_MS` (default 90000 =
+  90 seconds) and then stored. Limit: 10 doubts per student per 24 hours.
 
 CORS currently allows all origins so the Netlify frontend can call it.
 Tighten `Access-Control-Allow-Origin` in `server.js` to the Netlify domain

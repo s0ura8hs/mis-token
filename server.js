@@ -52,6 +52,11 @@ const OTP_PEPPER = (process.env.OTP_PEPPER || "").trim() ||
 // and code 123456 is accepted. NEVER set this in production (Render).
 const ALLOW_TEST_OTP = process.env.ALLOW_TEST_OTP === "1";
 
+// Doubt Solving: mentor reply (call link + slot) appears this long after a
+// doubt is raised. Default 90 seconds; env override exists for local tests.
+const DOUBT_REPLY_DELAY_MS = Math.max(0,
+  Number(process.env.DOUBT_REPLY_DELAY_MS) || 90000);
+
 // ---------------------------------------------------------------- courses
 // Server-side price table — the amount charged is always computed here,
 // never trusted from the browser. fee + gst, in rupees.
@@ -100,7 +105,7 @@ const COURSE_BRANCH = {
 // Not set           -> data.json next to this file. WARNING: Render's free
 // disk is ephemeral, so data.json is wiped on restart/redeploy. Set
 // DATABASE_URL for anything you want to keep.
-const COLLECTIONS = ["users", "sessions", "orders", "enrollments", "progress", "pendingSignups", "emailOtps"];
+const COLLECTIONS = ["users", "sessions", "orders", "enrollments", "progress", "pendingSignups", "emailOtps", "doubts"];
 const store = {};
 for (const c of COLLECTIONS) store[c] = new Map();
 let dbMode = "file";
@@ -376,14 +381,17 @@ function sendJson(res, code, obj) {
   });
   res.end(body);
 }
-function readBody(req) {
+function readBody(req, maxBytes = 100000) {
   return new Promise((resolve) => {
     let data = "";
+    let tooLarge = false;
     req.on("data", (chunk) => {
+      if (tooLarge) return; // keep draining, stop storing
       data += chunk;
-      if (data.length > 100000) req.destroy();
+      if (data.length > maxBytes) { tooLarge = true; data = ""; }
     });
     req.on("end", () => {
+      if (tooLarge) return resolve({ __tooLarge: true });
       try { resolve(JSON.parse(data || "{}")); } catch { resolve({}); }
     });
     req.on("error", () => resolve({}));
@@ -407,6 +415,109 @@ function issueSession(user) {
 const publicUser = (u) => ({ id: u.id, name: u.name, email: u.email, phone: u.phone });
 const userEnrollments = (userId) =>
   [...store.enrollments.values()].filter((e) => e.userId === userId);
+
+// ------------------------------------------------------------- doubts
+// Doubt Solving is a COURSE benefit: only a real course enrollment unlocks
+// it. A standalone Test Series pack and the Rs.1 payment-test item do not.
+const realCourseEnrollments = (userId) => userEnrollments(userId)
+  .filter((e) => COURSE_BRANCH[e.courseId]);
+// Mentor pool mirrors the faculty shown on the site (name + subjects), so
+// the reply comes from the branch faculty member closest to the subject.
+const MENTORS = {
+  CS: [["Er. Rohit Sharma", "Algorithms & Data Structures"],
+       ["Dr. Priya Nair", "Operating Systems & DBMS"],
+       ["Er. Amit Verma", "Computer Networks & TOC"],
+       ["Dr. Sneha Kulkarni", "Compiler Design & COA"],
+       ["Er. Vikram Singh", "Discrete Mathematics & Digital Logic"]],
+  DSAI: [["Dr. Ananya Iyer", "Machine Learning"],
+         ["Er. Kunal Mehta", "Probability & Statistics"],
+         ["Dr. Ritu Malhotra", "Linear Algebra & AI"],
+         ["Er. Arjun Patel", "DBMS & Data Structures"]],
+  EE: [["Er. Sandeep Yadav", "Electrical Machines & Power Systems"],
+       ["Dr. Kavita Rao", "Control Systems & Signals"],
+       ["Er. Manoj Gupta", "Network Theory & Analog Electronics"],
+       ["Dr. Farhan Khan", "Electromagnetic Fields"]],
+  EC: [["Er. Nikhil Joshi", "Analog Circuits"],
+       ["Dr. Meera Pillai", "Communications"],
+       ["Er. Rahul Chauhan", "Signals & Control Systems"],
+       ["Dr. Shweta Mishra", "Digital Circuits & Microprocessors"]],
+  ME: [["Er. Deepak Tyagi", "Thermodynamics & Heat Transfer"],
+       ["Dr. Pooja Deshmukh", "Fluid Mechanics"],
+       ["Er. Harish Chandra", "Strength of Materials & Machine Design"],
+       ["Dr. Imran Sheikh", "Theory of Machines & Manufacturing"]],
+  CE: [["Er. Ankit Rawat", "Structural Analysis & RCC Design"],
+       ["Dr. Geeta Nambiar", "Geotechnical Engineering"],
+       ["Er. Saurabh Pandey", "Transportation & Surveying"],
+       ["Dr. Lakshmi Venkat", "Environmental & Fluid Mechanics"]],
+  IN: [["Er. Varun Kapoor", "Sensors & Process Control"],
+       ["Dr. Nandini Bose", "Control Systems"],
+       ["Er. Tarun Malhotra", "Analog & Digital Electronics"],
+       ["Dr. Asha Menon", "Signals & Measurements"]],
+};
+function pickMentor(branch, subject, seedText) {
+  const pool = MENTORS[branch] || MENTORS.CS;
+  const words = new Set(String(subject || "").toLowerCase()
+    .split(/[^a-z]+/).filter((w) => w.length > 2));
+  let best = null, bestScore = -1;
+  for (const [name, subjects] of pool) {
+    const score = subjects.toLowerCase().split(/[^a-z]+/)
+      .filter((w) => words.has(w)).length;
+    if (score > bestScore) { bestScore = score; best = { name, subjects }; }
+  }
+  if (bestScore <= 0) { // deterministic pick when subject matches nobody
+    const n = [...String(seedText)].reduce((a, c) => a + c.charCodeAt(0), 0);
+    const [name, subjects] = pool[n % pool.length];
+    best = { name, subjects };
+  }
+  return best;
+}
+// Next mentor call slot: 7:00 PM IST, today if that is still at least an
+// hour away, otherwise tomorrow. IST = UTC+5:30 (no DST).
+function nextMentorSlot(nowMs) {
+  const IST = 5.5 * 3600 * 1000;
+  const istNow = new Date(nowMs + IST);
+  let slotIst = Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(),
+    istNow.getUTCDate(), 19, 0, 0);
+  if (slotIst - (nowMs + IST) < 3600 * 1000) slotIst += 24 * 3600 * 1000;
+  const slotAt = slotIst - IST;
+  const d = new Date(slotIst);
+  const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  const days = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+  const sameDay = d.getUTCDate() === istNow.getUTCDate() &&
+    d.getUTCMonth() === istNow.getUTCMonth();
+  const slotLabel = `${sameDay ? "Today" : "Tomorrow"}, ${days[d.getUTCDay()]} ` +
+    `${d.getUTCDate()} ${months[d.getUTCMonth()]} ${d.getUTCFullYear()} at 7:00 PM IST`;
+  return { slotAt, slotLabel };
+}
+// Mentor reply is generated once, on first read after the delay, then
+// stored with the doubt so link/slot never change afterwards.
+function maybeReplyDoubt(doubt) {
+  if (doubt.reply) return doubt;
+  const now = Date.now();
+  if (now - doubt.createdAt < DOUBT_REPLY_DELAY_MS) return doubt;
+  const mentor = pickMentor(doubt.branch, doubt.subject, doubt.id);
+  const { slotAt, slotLabel } = nextMentorSlot(now);
+  const shortId = doubt.id.replace(/^dbt_/, "").slice(0, 10);
+  doubt.reply = {
+    mentorName: mentor.name,
+    mentorSubject: mentor.subjects,
+    text: `Namaste! Your ${doubt.subject} doubt is scheduled for a live ` +
+      `call with me. Please join the meeting link below at the given ` +
+      `time and keep your question (and rough work, if any) ready — we ` +
+      `will solve it step by step together on the call.`,
+    meetingLink: `https://meet.jit.si/mis-gate-doubt-${shortId}`,
+    slotAt, slotLabel, repliedAt: now,
+  };
+  put("doubts", doubt.id, doubt);
+  return doubt;
+}
+const publicDoubt = (d) => ({
+  id: d.id, courseId: d.courseId, courseName: d.courseName,
+  branch: d.branch, subject: d.subject, question: d.question,
+  image: d.image || null, createdAt: d.createdAt,
+  status: d.reply ? "mentor-replied" : "question-raised",
+  reply: d.reply || null,
+});
 
 async function razorpayCreateOrder(amountPaise, receipt) {
   const r = await fetch("https://api.razorpay.com/v1/orders", {
@@ -621,7 +732,7 @@ const server = http.createServer(async (req, res) => {
     // ---- orders / enrollments / progress (login required) ----
     const confirmMatch = /^\/orders\/([\w-]+)\/confirm$/.exec(url.pathname);
     if (url.pathname.startsWith("/orders") || url.pathname === "/enrollments" ||
-        url.pathname === "/progress") {
+        url.pathname === "/progress" || url.pathname === "/doubts") {
       const user = authUser(req);
       if (!user) return sendJson(res, 401, { ok: false, error: "Please log in again." });
 
@@ -735,6 +846,67 @@ const server = http.createServer(async (req, res) => {
         const record = { id, userId: user.id, courseId, kind, key, value, updatedAt: Date.now() };
         put("progress", id, record);
         return sendJson(res, 200, { ok: true, progress: record });
+      }
+
+      // ---- Doubt Solving (real course enrollment required) ----
+      if (route === "POST /doubts" || route === "GET /doubts") {
+        const myCourses = realCourseEnrollments(user.id);
+        if (!myCourses.length)
+          return sendJson(res, 403, { ok: false,
+            error: "Doubt Solving is available after you purchase a course." });
+
+        if (route === "GET /doubts") {
+          const doubts = [...store.doubts.values()]
+            .filter((d) => d.userId === user.id)
+            .sort((a, b) => b.createdAt - a.createdAt)
+            .map((d) => publicDoubt(maybeReplyDoubt(d)));
+          return sendJson(res, 200, { ok: true, doubts });
+        }
+
+        const body = await readBody(req, 1400000);
+        if (body.__tooLarge)
+          return sendJson(res, 413, { ok: false,
+            error: "That image is too large. Please upload a smaller photo." });
+        const courseId = typeof body.courseId === "string" ? body.courseId : "";
+        if (!myCourses.some((e) => e.courseId === courseId))
+          return sendJson(res, 403, { ok: false,
+            error: "Please choose a course from My Courses." });
+        const subject = typeof body.subject === "string" ? body.subject.trim() : "";
+        if (!subject || subject.length > 80)
+          return sendJson(res, 400, { ok: false, error: "Please select a subject." });
+        const question = typeof body.question === "string" ? body.question.trim() : "";
+        if (question.length > 2000)
+          return sendJson(res, 400, { ok: false,
+            error: "Please keep your question within 2000 characters." });
+        let image = null;
+        if (body.image !== undefined && body.image !== null && body.image !== "") {
+          const m = typeof body.image === "string" &&
+            /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(body.image);
+          if (!m)
+            return sendJson(res, 400, { ok: false,
+              error: "Please upload a JPG, PNG or WebP image." });
+          if (body.image.length > 1000000)
+            return sendJson(res, 413, { ok: false,
+              error: "That image is too large. Please upload a smaller photo." });
+          image = body.image;
+        }
+        if (!question && !image)
+          return sendJson(res, 400, { ok: false,
+            error: "Type your question or upload a photo of it." });
+        const dayAgo = Date.now() - 24 * 3600 * 1000;
+        const recent = [...store.doubts.values()]
+          .filter((d) => d.userId === user.id && d.createdAt > dayAgo).length;
+        if (recent >= 10)
+          return sendJson(res, 429, { ok: false,
+            error: "You have raised 10 doubts in the last 24 hours. Please try again later." });
+        const doubt = {
+          id: uid("dbt_"), userId: user.id, courseId,
+          courseName: COURSES[courseId].name,
+          branch: COURSE_BRANCH[courseId], subject, question, image,
+          createdAt: Date.now(), reply: null,
+        };
+        put("doubts", doubt.id, doubt);
+        return sendJson(res, 200, { ok: true, doubt: publicDoubt(doubt) });
       }
     }
 
