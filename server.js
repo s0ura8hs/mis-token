@@ -80,6 +80,10 @@ const COURSES = {
   // points: this entry, the 409 exemption and voucher exclusion in
   // POST /orders, plus the frontend TEST_COURSE block in app.js.
   "test-payment": { name: "MIS GATE Academy — Payment Test (₹1)", fee: 1, gst: 0 },
+  // Hidden free variant of CS&IT 2028 (owner link only, never listed or
+  // sold): distinct id/name so it never collides with the paid course's
+  // already-enrolled check. Enrolled only via POST /free-enroll.
+  "gate28-csit-free": { name: "GATE Live Online 2028 (CS & IT)", fee: 0, gst: 0 },
   // Standalone Test Series packs: one per branch, ₹5,000 total payable
   // INCLUDING GST (fee 4237 + gst 763 = 5000; nothing added on top).
   // Free with any course of the same branch; GATE30 never discounts these.
@@ -98,7 +102,16 @@ const COURSE_BRANCH = {
   "gate28-dsai": "DSAI", "gate28-csit": "CS", "gate28-me": "ME",
   "gate27-in": "IN", "gate27-ce": "CE", "gate27-ee": "EE", "gate27-ec": "EC",
   "gate27-dsai": "DSAI", "gate27-csit": "CS", "gate27-me": "ME",
+  "gate28-csit-free": "CS",
 };
+
+// Hidden free-enrollment link (owner only, never linked on the site).
+// Only the SHA-256 hash of the link token lives here — the token itself
+// exists solely in the private link. To revoke/rotate, replace this hash
+// with the hash of a new token.
+const FREE_ENROLL_COURSE_ID = "gate28-csit-free";
+const FREE_ENROLL_TOKEN_HASH =
+  "9276e411397bf609b929943b95a007f7735c5d8a1daaafdc0a5917bed4fe8399";
 
 // ---------------------------------------------------------------- storage
 // DATABASE_URL set  -> Postgres (Neon free tier works), JSONB blobs.
@@ -734,6 +747,7 @@ const server = http.createServer(async (req, res) => {
     const doubtDeleteMatch = /^\/doubts\/([\w-]+)$/.exec(url.pathname);
     if (url.pathname.startsWith("/orders") || url.pathname === "/enrollments" ||
         url.pathname === "/progress" || url.pathname === "/doubts" ||
+        url.pathname === "/free-enroll" ||
         url.pathname.startsWith("/doubts/")) {
       const user = authUser(req);
       if (!user) return sendJson(res, 401, { ok: false, error: "Please log in again." });
@@ -741,7 +755,8 @@ const server = http.createServer(async (req, res) => {
       if (route === "POST /orders") {
         const body = await readBody(req);
         const items = Array.isArray(body.items) ? [...new Set(body.items)] : [];
-        if (!items.length || items.some((id) => !COURSES[id]))
+        if (!items.length || items.some((id) => !COURSES[id]) ||
+            items.includes(FREE_ENROLL_COURSE_ID))
           return sendJson(res, 400, { ok: false, error: "Your cart has an invalid item." });
         const enrolled = new Set(userEnrollments(user.id).map((e) => e.courseId));
         // TEST-PAYMENT: repeat purchase allowed for the ₹1 test course only.
@@ -819,6 +834,42 @@ const server = http.createServer(async (req, res) => {
             });
         }
         return sendJson(res, 200, { ok: true, order, enrollments: userEnrollments(user.id) });
+      }
+
+      if (route === "POST /free-enroll") {
+        // Hidden owner link: token checked by hash, timing-safe. A wrong
+        // token reveals nothing about what the link is for.
+        if (rateLimited("free-enroll:" + user.id, 10, 10 * 60 * 1000))
+          return sendJson(res, 429, { ok: false, error: "Too many attempts. Please try again later." });
+        const body = await readBody(req);
+        const token = typeof body.token === "string" ? body.token.trim() : "";
+        const given = Buffer.from(sha256(token));
+        const expected = Buffer.from(FREE_ENROLL_TOKEN_HASH);
+        if (!token || given.length !== expected.length ||
+            !crypto.timingSafeEqual(given, expected))
+          return sendJson(res, 403, { ok: false, error: "This link is not valid." });
+        const courseId = FREE_ENROLL_COURSE_ID;
+        const enrollId = user.id + "|" + courseId;
+        if (store.enrollments.has(enrollId))
+          return sendJson(res, 200, { ok: true, alreadyEnrolled: true,
+            enrollments: userEnrollments(user.id) });
+        const order = {
+          id: uid("ord_"), userId: user.id,
+          items: [{ courseId, name: COURSES[courseId].name, type: "course",
+            branch: COURSE_BRANCH[courseId], fee: 0, gst: 0, total: 0 }],
+          subtotal: 0, voucher: null, discount: 0, total: 0,
+          status: "paid", free: true,
+          razorpayOrderId: null, paymentId: null,
+          createdAt: Date.now(), paidAt: Date.now(),
+        };
+        put("orders", order.id, order);
+        put("enrollments", enrollId, {
+          id: enrollId, userId: user.id, courseId,
+          type: "course", branch: COURSE_BRANCH[courseId],
+          orderId: order.id, createdAt: Date.now(),
+        });
+        return sendJson(res, 200, { ok: true, alreadyEnrolled: false,
+          order, enrollments: userEnrollments(user.id) });
       }
 
       if (route === "GET /orders") {
