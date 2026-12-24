@@ -75,11 +75,6 @@ const COURSES = {
   "gate27-dsai": { name: "GATE Live Online 2027 (DS & AI)",         fee: 34000, gst: 6120 },
   "gate27-csit": { name: "GATE Live Online 2027 (CS & IT)",         fee: 34000, gst: 6120 },
   "gate27-me":   { name: "GATE Live Online 2027 (Mechanical)",      fee: 38093, gst: 6857 },
-  // TEST-PAYMENT (temporary, remove after live-payment verification):
-  // hidden ₹1 course, total exactly 100 paise, no GST. Removal touch
-  // points: this entry, the 409 exemption and voucher exclusion in
-  // POST /orders, plus the frontend TEST_COURSE block in app.js.
-  "test-payment": { name: "MIS GATE Academy — Payment Test (₹1)", fee: 1, gst: 0 },
   // Hidden free variant of CS&IT 2028 (owner link only, never listed or
   // sold): distinct id/name so it never collides with the paid course's
   // already-enrolled check. Enrolled only via POST /free-enroll.
@@ -759,8 +754,7 @@ const server = http.createServer(async (req, res) => {
             items.includes(FREE_ENROLL_COURSE_ID))
           return sendJson(res, 400, { ok: false, error: "Your cart has an invalid item." });
         const enrolled = new Set(userEnrollments(user.id).map((e) => e.courseId));
-        // TEST-PAYMENT: repeat purchase allowed for the ₹1 test course only.
-        if (items.some((id) => id !== "test-payment" && enrolled.has(id)))
+        if (items.some((id) => enrolled.has(id)))
           return sendJson(res, 409, { ok: false, error: "One of these courses is already in My Courses." });
         // Test Series is FREE with a course of the same branch: never sell
         // the standalone pack to a student who already has it included,
@@ -780,10 +774,9 @@ const server = http.createServer(async (req, res) => {
         }));
         const subtotal = lines.reduce((s, l) => s + l.total, 0);
         const voucher = typeof body.voucher === "string" ? body.voucher.trim().toUpperCase() : "";
-        // Voucher never discounts the ₹1 test item or Test Series packs
+        // Voucher never discounts Test Series packs
         // (₹5,000 incl. GST is final); total floored at ₹1 for Razorpay.
-        const discountable = lines.filter((l) =>
-          l.courseId !== "test-payment" && l.type !== "test-series")
+        const discountable = lines.filter((l) => l.type !== "test-series")
           .reduce((sum, l) => sum + l.total, 0);
         const discount = voucher === "GATE30" ? Math.round(discountable * 0.30) : 0;
         const order = {
